@@ -1,14 +1,16 @@
-// Wet walls next to a running sprinkler: the spray that reaches a wall soaks it, beads of water cling to it and run down.
+// Wet walls next to a running sprinkler: the spray that reaches a wall soaks it, drops of water cling to it and run down.
 //
 // The mesh (BuildWetWallMesh) is one quad per wall face the spray reaches, in the space of the water object - the
 // sprinkler head is the origin, y = 0 is the ceiling and the floor is at y = -_WallH.
 //
-// The water on the wall is built from three layers, each shaded as real water:
-//   * soaked plaster   darker and glossy where the spray lands
-//   * beads            thousands of tiny drops, each a little half-ball of water: per pixel the shader rebuilds the
-//                      ball's normal, so every bead bends the wall behind it (upside down image, from the colour
-//                      pyramid), mirrors the lamps and has a bright rim
-//   * running drops    larger drops slide down with a thin wet trail behind them, and thin rivulets run between them
+// The water on the wall is built from four layers, each shaded as real water:
+//   * soaked plaster   darker and glossy where the spray lands, with a faint tide line where it dried
+//   * beads            many small drops that cling to the wall. Each one is a lens: the wall behind it shows upside down
+//                      and magnified (colour pyramid), its rim turns dark (total internal reflection) and then reflects
+//                      the room, lamps shine through it as bright spots, and a thin meniscus darkens its bottom edge
+//   * running drops    larger drops gather weight and fall under gravity: they accelerate, stretch into teardrops and
+//                      leave a thin film above them
+//   * rivulets         thin wet lines between the drops
 //
 //   positionOS.xz = metres from the head, positionOS.y = metres below the head, normalOS = the wall normal
 Shader "Backrooms/SprinklerWall"
@@ -120,43 +122,74 @@ Shader "Backrooms/SprinklerWall"
                 return o;
             }
 
-            // A field of drops on the wall plane. Every cell holds one drop (a half ball) at a random place and radius.
-            // Returns the drop's surface normal in the wall frame (x along the wall, y up, z out of the wall) and coverage.
-            // slide > 0 lets the drop of the cell slide down with its own speed (and leave a trail).
+            // A field of water drops on the wall plane. Every cell holds at most one drop, at a random place and size.
+            // Sizes are skewed to small: a spray film breaks into many small drops and a few large ones. Big drops hang
+            // lower, gravity stretches them. A running drop (slide > 0) gathers weight, accelerates down its cell and
+            // starts again at the top, and it leaves a thin film above it. Returns the drop's surface normal in the wall
+            // frame (x along the wall, y up, z out of the wall), its coverage (soft edge) and the film in 'trail'.
             float4 DropField(float2 q, float cell, float rMin, float rMax, float presence, float slide, float2 seed2, out float trail)
             {
                 float2 id = floor(q / cell);
                 float2 f = frac(q / cell);
                 float4 hs = hash42(id + seed2);
                 float4 hs2 = hash42(id * 1.7 + seed2 + 11.0);
-                trail = 0.0;
-                if (hs.z > presence) return float4(0, 0, 1, 0);
-
-                float rad = lerp(rMin, rMax, hs.w * hs.w) / cell;               // in cell units
+                float present = step(hs.z, presence);
+                float size01 = pow(hs.w, 3.0);
+                float rad = lerp(rMin, rMax, size01) / cell;                     // in cell units
                 float2 ctr = lerp(float2(rad, rad), float2(1.0 - rad, 1.0 - rad), hs.xy);
-                float ph = 0.0;                                                  // how far the sliding drop has run down its cell (0 top .. 1 bottom)
+                float e = 1.0 + 0.25 * size01;                                    // gravity: big drops hang lower
+                float ph = 0.0;
+                float fade = 1.0;
+                trail = 0.0;
                 if (slide > 0.0)
                 {
-                    // the drop slides down its cell and starts again at the top; the cell above's trail is not needed: one cell is tall
                     float spd = (0.05 + 0.25 * hs2.x) * slide;
-                    ph = frac(_TimeParameters.x * spd + hs2.y);
-                    ctr.y = lerp(1.0 - rad, rad, ph * ph);                       // gravity: it starts slowly and speeds up
-                    // thin wet trail above the drop: longer the faster it runs
+                    ph = frac(_TimeParameters.x * spd + hs2.y);                   // 0 at the top of its run, 1 at the bottom
+                    ctr.y = lerp(1.0 - rad, rad, ph * ph);                        // free fall: it speeds up as it goes
+                    e += 0.5 * ph;                                                // the faster it runs, the longer it gets
+                    fade = smoothstep(0.0, 0.08, ph) * (1.0 - smoothstep(0.90, 1.0, ph));   // forms and vanishes at the ends of its run
                     float above = f.y - ctr.y;
-                    trail = step(0.0, above) * SpS(0.4 + 0.5 * ph, 0.0, above) * SpS(rad * 0.5, rad * 0.15, abs(f.x - ctr.x)) * 0.8;
+                    trail = step(0.0, above) * SpS(0.3 + 0.5 * ph, 0.0, above) * SpS(rad * 0.5, rad * 0.15, abs(f.x - ctr.x)) * fade * 0.8 * present;
                 }
                 float2 d = (f - ctr) / rad;
-                // drops that slide are longer than they are wide, and stretch more the faster they fall
-                if (slide > 0.0)
-                {
-                    d.y *= lerp(0.78, 0.62, ph);
-                    // teardrop: narrow at the top where the water is pulled from, round at the bottom
-                    d.x /= lerp(1.0, 0.55, saturate(d.y));
-                }
+                d.y /= e;
+                if (slide > 0.0) d.x /= lerp(1.0, 0.55, saturate(d.y));           // teardrop: narrow at the top, where the film is
                 float r2 = dot(d, d);
-                if (r2 >= 1.0) return float4(0, 0, 1, 0);
-                float nz = sqrt(1.0 - r2);
-                return float4(d.x, d.y, nz, 1.0);
+                float cover = (1.0 - smoothstep(0.84, 1.0, r2)) * fade * present;
+                float nz = sqrt(saturate(1.0 - r2));
+                return float4(d.x, d.y, nz, cover);
+            }
+
+            // One drop of water on the wall, shaded as a lens. Its middle shows the wall behind it upside down and
+            // magnified, its rim turns dark (total internal reflection) and then reflects the room, lamps shine through
+            // it as bright spots, and a thin meniscus darkens the line where it sits on the wall.
+            // Returns premultiplied colour and coverage.
+            float4 DropLens(float4 dd, float3 wallN, float3 tangent, float3 P, float3 V, float2 uv0, float3 amb, float refr)
+            {
+                if (dd.w <= 0.0) return float4(0, 0, 0, 0);
+                float3 N = normalize(tangent * dd.x + float3(0.0, dd.y, 0.0) + wallN * dd.z);
+                float3 Nw = TransformObjectToWorldDir(N, true);
+                if (dot(Nw, V) < 0.0) Nw = reflect(Nw, TransformObjectToWorldDir(wallN, true));   // seen from behind: keep it facing the eye
+                float ndv = saturate(dot(Nw, V));
+                float fres = SprkFresnel(ndv);
+                float rim = pow(1.0 - ndv, 2.0);
+                float edge = 1.0 - dd.z;                                          // 0 in the middle of the drop, 1 at its rim
+
+                float3 Nv = mul((float3x3)UNITY_MATRIX_V, Nw);
+                float2 shift = -SprkViewToUV(Nv.xy) * 0.09 * refr * (0.5 + 0.5 * dd.z);
+                float3 seen = SprkRefractScene(uv0, shift, 0.0, SprkExpose(amb * 0.3));
+                seen *= (1.0 - 0.6 * smoothstep(0.55, 1.0, edge)) * (1.0 - fres);
+                seen *= 1.0 - 0.35 * SpS(-0.2, -0.95, dd.y);                      // meniscus along the bottom edge
+
+                float3 Rf = reflect(-V, Nw);
+                float3 sky = amb * lerp(0.35, 1.2, saturate(Rf.y * 0.5 + 0.5)) * fres * 1.4;
+                float3 lamps = SprkSpecular(P, Nw, V, 500.0) * _Sparkle * (0.35 + fres);
+                float3 col = seen * float3(0.85, 0.88, 0.90) + SprkExpose((sky + lamps + amb * rim * 0.20) * _Tint.rgb);
+                float cover = dd.w;
+            #if !SPRK_PYRAMID
+                cover *= saturate(0.2 + 0.6 * fres + 0.3 * rim);
+            #endif
+                return float4(col * cover, cover);
             }
 
             float4 Frag(Varyings i) : SV_Target
@@ -195,49 +228,27 @@ Shader "Backrooms/SprinklerWall"
 
                 // ---- beads (many, tiny, static) and running drops (fewer, larger, sliding)
                 float trailA, trailB;
-                float4 beadS = DropField(q * 1.0, 0.032, 0.0032, 0.0075, 0.55 * m, 0.0, float2(_Seed, 3.0), trailA);
-                float4 beadL = DropField(q * 1.0 + float2(0.0, 0.0), 0.10, 0.0065, 0.0140, 0.28 * m * _Drip, 1.0, float2(_Seed + 9.0, 5.0), trailB);
-                float4 bead = beadL.w > 0.5 ? beadL : beadS;
-                float beadCover = max(beadS.w, beadL.w);
-
-                // ---- surface normal (wall frame -> object space; the object is only translated, so this is world space)
-                float3 N = wallN;
-                N += tangent * ((cf - 0.5) * riv * 1.6) + float3(0.0, (n - 0.5) * 0.25 * m, 0.0);
-                if (beadCover > 0.5) N = normalize(tangent * bead.x * 1.0 + float3(0.0, bead.y, 0.0) + wallN * bead.z);
-                N = normalize(N);
-                float3 Nw = TransformObjectToWorldDir(N, true);
-                float3 P = i.posRWS;
-                float3 V = normalize(-P);
-                if (dot(Nw, V) < 0.0) Nw = reflect(Nw, TransformObjectToWorldDir(wallN, true));   // seen from behind: keep it facing the eye
-                float ndv = saturate(dot(Nw, V));
-                float fres = SprkFresnel(ndv);
-                float3 Rf = reflect(-V, Nw);
+                float4 beadS = DropField(q, 0.032, 0.0032, 0.0075, 0.55 * m, 0.0, float2(_Seed, 3.0), trailA);
+                float4 beadL = DropField(q, 0.10, 0.0065, 0.0140, 0.28 * m * _Drip, 1.0, float2(_Seed + 9.0, 5.0), trailB);
 
                 // ---- wet plaster: darker, glossy, lamps as soft patches
+                float3 P = i.posRWS;
+                float3 V = normalize(-P);
                 float3 wetN = normalize(TransformObjectToWorldDir(wallN, true) + float3(0, (n - 0.5) * 0.08, 0));
-                float3 sheen = SprkSpecular(P, wetN, V, 70.0) * 0.14 + amb * fres * 0.25;
+                float3 sheen = SprkSpecular(P, wetN, V, 70.0) * 0.14 + amb * SprkFresnel(saturate(dot(wetN, V))) * 0.25;
                 float3 wetCol = SprkExpose(sheen * _Tint.rgb * m * 0.6);
                 // the tide line: where the spray's water dried at its edge the plaster is a little darker in a thin band
                 float tide = saturate(1.0 - abs(m - 0.3) / 0.12) * _Darken * 0.6;
                 float wetA = saturate(m * _Darken + tide + riv * 0.16 + max(trailA, trailB) * 0.10 * m);
 
-                // ---- drops: little lenses of water on the wall
+                // ---- drops: running drops lie over the static beads, both over the wet plaster
                 float2 uv0 = i.positionCS.xy * _ScreenSize.zw;
-                float3 Nv = mul((float3x3)UNITY_MATRIX_V, Nw);
-                float2 shift = -SprkViewToUV(Nv.xy) * 0.045 * _Refract;
-                float3 bg = SprkExpose(amb * 0.3);
-                float3 scene = SprkRefractScene(uv0, shift, 0.0, bg) * (1.0 - fres) * float3(0.85, 0.88, 0.90);
-                float3 mirror = amb * lerp(0.35, 1.2, saturate(Rf.y * 0.5 + 0.5)) * fres * 1.4;
-                float3 lamps = SprkSpecular(P, Nw, V, 500.0) * _Sparkle * (0.35 + fres);
-                float rim = pow(1.0 - ndv, 2.0);
-                float3 beadCol = scene + SprkExpose((mirror + lamps + amb * rim * 0.20) * _Tint.rgb);
-                float ba = beadCover * saturate(m * 1.4);
-            #if !SPRK_PYRAMID
-                ba *= saturate(0.2 + 0.6 * fres + 0.3 * rim);
-            #endif
+                float4 lensS = DropLens(beadS, wallN, tangent, P, V, uv0, amb, 0.8 * _Refract);
+                float4 lensL = DropLens(beadL, wallN, tangent, P, V, uv0, amb, _Refract);
+                float4 drops = lensL + lensS * (1.0 - lensL.a);
 
-                float3 col = wetCol * (1.0 - ba) + beadCol * ba;
-                float a = wetA * (1.0 - ba) + ba;
+                float3 col = wetCol * (1.0 - drops.a) + drops.rgb;
+                float a = wetA * (1.0 - drops.a) + drops.a;
                 return float4(col, saturate(a));
             }
             ENDHLSL

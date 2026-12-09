@@ -69,6 +69,8 @@ public partial class BackroomsLevel0
     [Min(2f)] public float sprinklerWetSeconds = 12f;
     [Tooltip("How far (m) the water spreads from the head before it stops.")]
     [Min(0.5f)] public float sprinklerWetRadius = 2.7f;
+    [Tooltip("Seconds the standing water takes to drain away and dry up once the spray has stopped. The carpet stays damp after the puddle is gone.")]
+    [Min(10f)] public float sprinklerDryingSeconds = 120f;
     public enum SprinklerQuality { High, Ultra, Cinematic }
     [Header("Water quality (every drop is a real 3D ball of mesh)")]
     [Tooltip("Triangles per drop at full detail: High ~290, Ultra ~440, Cinematic ~870. Far sprinklers always use fewer.")]
@@ -118,6 +120,8 @@ public partial class BackroomsLevel0
         public AudioSource audio;
         public float seed;                    // variation of the noise
         public float wet;                     // 0..1
+        public float puddle;                  // 0..1 depth of the standing water (before it drains)
+        public float drySeconds;              // seconds since the spray was finished (the puddle drains and dries)
         public float handleT;                 // 0..1 (handle swung down)
         public bool active;
         public float runT;                    // seconds since the head burst
@@ -652,8 +656,8 @@ public partial class BackroomsLevel0
                 u.handleT = Mathf.MoveTowards(u.handleT, 1f, dt * 5f);
                 u.handle.localRotation = Quaternion.Euler(-42f * u.handleT, 0f, 0f);
             }
-            if (!u.active || u.finished) continue;
-
+            if (!u.active) continue;
+            if (u.finished) { DryWetFloor(u, dt); continue; }
             u.runT += dt;
             float run = Mathf.Max(3f, sprinklerRunSeconds);
             float after = u.runT - run;                                    // seconds since the water was shut off
@@ -673,7 +677,8 @@ public partial class BackroomsLevel0
             {
                 float w = 1f - u.wet;
                 u.floorMat.SetFloat(SprkWetId, 1f - w * w);                     // the patch spreads quickly, then slows down
-                u.floorMat.SetFloat(SprkPuddleId, Mathf.Clamp01((u.wet - 0.3f) / 0.5f));
+                u.puddle = Mathf.Clamp01((u.wet - 0.3f) / 0.5f);
+                u.floorMat.SetFloat(SprkPuddleId, u.puddle);
             }
             if (u.wallMat != null)
             {
@@ -712,6 +717,19 @@ public partial class BackroomsLevel0
         }
     }
 
+    /// <summary>Once the spray is over the puddle drains into the floor and the carpet dries slowly, not all at once.</summary>
+    void DryWetFloor(SprinklerUnit u, float dt)
+    {
+        if (u.floorMat == null) return;
+        u.drySeconds += dt;
+        float d = Mathf.Clamp01(u.drySeconds / Mathf.Max(10f, sprinklerDryingSeconds));
+        float w = 1f - u.wet;
+        u.floorMat.SetFloat(SprkPuddleId, u.puddle * (1f - Mathf.SmoothStep(0f, 1f, d)));   // the standing water drains first
+        u.floorMat.SetFloat(SprkWetId, (1f - w * w) * (1f - 0.75f * d));                     // the carpet stays damp far longer
+        if (u.wallMat != null)
+            u.wallMat.SetFloat(SprkWetId, Mathf.Clamp01(u.wet * 2.5f) * (1f - Mathf.SmoothStep(0f, 1f, d)));   // the walls run dry, the wet streaks go first
+    }
+
     /// <summary>Pulls a station: the handle drops and every sprinkler of the zone bursts.</summary>
     void PullSprinkler(SprinklerUnit station)
     {
@@ -726,6 +744,8 @@ public partial class BackroomsLevel0
         u.runT = 0f;
         u.finished = false;
         u.wet = 0f;
+        u.puddle = 0f;
+        u.drySeconds = 0f;
         u.strength = 0f;
         u.gush = 1f;
         u.lod = -1;

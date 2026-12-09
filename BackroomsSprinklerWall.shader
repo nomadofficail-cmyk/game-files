@@ -134,19 +134,25 @@ Shader "Backrooms/SprinklerWall"
 
                 float rad = lerp(rMin, rMax, hs.w * hs.w) / cell;               // in cell units
                 float2 ctr = lerp(float2(rad, rad), float2(1.0 - rad, 1.0 - rad), hs.xy);
+                float ph = 0.0;                                                  // how far the sliding drop has run down its cell (0 top .. 1 bottom)
                 if (slide > 0.0)
                 {
                     // the drop slides down its cell and starts again at the top; the cell above's trail is not needed: one cell is tall
                     float spd = (0.05 + 0.25 * hs2.x) * slide;
-                    float ph = frac(_TimeParameters.x * spd + hs2.y);
-                    ctr.y = lerp(1.0 - rad, rad, ph);
-                    // thin wet trail above the drop
+                    ph = frac(_TimeParameters.x * spd + hs2.y);
+                    ctr.y = lerp(1.0 - rad, rad, ph * ph);                       // gravity: it starts slowly and speeds up
+                    // thin wet trail above the drop: longer the faster it runs
                     float above = f.y - ctr.y;
-                    trail = step(0.0, above) * SpS(0.9, 0.0, above) * SpS(rad * 0.5, rad * 0.15, abs(f.x - ctr.x)) * 0.8;
+                    trail = step(0.0, above) * SpS(0.4 + 0.5 * ph, 0.0, above) * SpS(rad * 0.5, rad * 0.15, abs(f.x - ctr.x)) * 0.8;
                 }
                 float2 d = (f - ctr) / rad;
-                // drops that slide are a little longer than they are wide
-                if (slide > 0.0) d.y *= 0.78;
+                // drops that slide are longer than they are wide, and stretch more the faster they fall
+                if (slide > 0.0)
+                {
+                    d.y *= lerp(0.78, 0.62, ph);
+                    // teardrop: narrow at the top where the water is pulled from, round at the bottom
+                    d.x /= lerp(1.0, 0.55, saturate(d.y));
+                }
                 float r2 = dot(d, d);
                 if (r2 >= 1.0) return float4(0, 0, 1, 0);
                 float nz = sqrt(1.0 - r2);
@@ -211,7 +217,9 @@ Shader "Backrooms/SprinklerWall"
                 float3 wetN = normalize(TransformObjectToWorldDir(wallN, true) + float3(0, (n - 0.5) * 0.08, 0));
                 float3 sheen = SprkSpecular(P, wetN, V, 70.0) * 0.14 + amb * fres * 0.25;
                 float3 wetCol = SprkExpose(sheen * _Tint.rgb * m * 0.6);
-                float wetA = saturate(m * _Darken + riv * 0.16 + max(trailA, trailB) * 0.10 * m);
+                // the tide line: where the spray's water dried at its edge the plaster is a little darker in a thin band
+                float tide = saturate(1.0 - abs(m - 0.3) / 0.12) * _Darken * 0.6;
+                float wetA = saturate(m * _Darken + tide + riv * 0.16 + max(trailA, trailB) * 0.10 * m);
 
                 // ---- drops: little lenses of water on the wall
                 float2 uv0 = i.positionCS.xy * _ScreenSize.zw;
